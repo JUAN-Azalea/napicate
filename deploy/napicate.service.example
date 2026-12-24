@@ -1,0 +1,23 @@
+[Unit]
+Description=napicate - NapCat (OneBot v11) Bridge for Pi Coding Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=napicate
+Group=napicate
+WorkingDirectory=/opt/napicate
+Environment=NODE_ENV=production
+Environment=NAPICATE_CONFIG=/etc/napicate/config.json
+Environment=PI_CODING_AGENT_DIR=/etc/napicate/pi-agent
+ExecStart=/usr/bin/node /opt/napicate/dist/main.js
+Restart=always
+RestartSec=3
+MemoryMax=2G
+TasksMax=256
+# Note: keep NoNewPrivileges unset when Ubuntu AppArmor restricts unprivileged
+# user namespaces, otherwise /usr/bin/bwrap cannot create sandboxes.
+
+[Install]
+WantedBy=multi-user.target

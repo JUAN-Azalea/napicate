@@ -1,0 +1,33 @@
+{
+  "name": "napicate",
+  "version": "0.1.0",
+  "description": "Lightweight NapCat (OneBot v11) bridge for Pi Coding Agent — silent group listening, per-(scene, user) Bubblewrap sandboxes, recursive merged forwards, and on-demand vision/files.",
+  "license": "SEE LICENSE IN LICENSE",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zhuoxuanliu53-svg/napicate.git"
+  },
+  "homepage": "https://github.com/zhuoxuanliu53-svg/napicate#readme",
+  "bugs": {
+    "url": "https://github.com/zhuoxuanliu53-svg/napicate/issues"
+  },
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/main.js",
+    "test": "node --test dist/test/*.test.js"
+  },
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "^1.10.0",
+    "typebox": "^1.3.27",
+    "ws": "^8.18.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/ws": "^8.5.14",
+    "typescript": "^5.8.0"
+  }
+}

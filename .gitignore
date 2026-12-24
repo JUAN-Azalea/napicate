@@ -1,0 +1,14 @@
+node_modules/
+dist/
+*.log
+config.json
+models.json
+auth.json
+settings.json
+.env
+.env.*
+*.local
+*.tgz
+*.tar.gz
+.DS_Store
+Thumbs.db
