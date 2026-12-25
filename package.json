@@ -9,11 +9,11 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/zhuoxuanliu53-svg/napicate.git"
+    "url": "https://github.com/JUAN-Azalea/napicate.git"
   },
-  "homepage": "https://github.com/zhuoxuanliu53-svg/napicate#readme",
+  "homepage": "https://github.com/JUAN-Azalea/napicate#readme",
   "bugs": {
-    "url": "https://github.com/zhuoxuanliu53-svg/napicate/issues"
+    "url": "https://github.com/JUAN-Azalea/napicate/issues"
   },
   "scripts": {
     "build": "tsc",

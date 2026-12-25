@@ -96,7 +96,7 @@ sudo chmod 700 /var/lib/napicate/workspaces/sessions /var/lib/napicate/workspace
 ### 3. 拉取代码并编译
 
 ```bash
-sudo git clone https://github.com/zhuoxuanliu53-svg/napicate.git /opt/napicate
+sudo git clone https://github.com/JUAN-Azalea/napicate.git /opt/napicate
 cd /opt/napicate
 sudo npm install
 sudo npm run build
