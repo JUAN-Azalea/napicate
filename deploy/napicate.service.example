@@ -15,9 +15,10 @@ ExecStart=/usr/bin/node /opt/napicate/dist/main.js
 Restart=always
 RestartSec=3
 MemoryMax=2G
-TasksMax=256
+TasksMax=512
 # Note: keep NoNewPrivileges unset when Ubuntu AppArmor restricts unprivileged
 # user namespaces, otherwise /usr/bin/bwrap cannot create sandboxes.
+# TasksMax=512 gives comfortable headroom for lazy headless Chrome + bwrap sandboxes.
 
 [Install]
 WantedBy=multi-user.target

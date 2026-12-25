@@ -302,7 +302,18 @@ export class OneBotServer {
 
 	async sendText(target: ChatTarget, text: string): Promise<string | undefined> {
 		const cleaned = formatForQQ(text);
-		const chunks = splitChunks(cleaned);
+		return this.sendChunkedText(target, splitChunks(cleaned));
+	}
+
+	/**
+	 * Send text verbatim without passing through formatForQQ() (used for raw model error pass-through).
+	 */
+	async sendRawText(target: ChatTarget, text: string): Promise<string | undefined> {
+		const chunks = splitChunks(text, 1800);
+		return this.sendChunkedText(target, chunks);
+	}
+
+	private async sendChunkedText(target: ChatTarget, chunks: string[]): Promise<string | undefined> {
 		let lastMsgId: string | undefined;
 		for (let i = 0; i < chunks.length; i++) {
 			const res =

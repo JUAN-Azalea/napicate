@@ -21,7 +21,7 @@ async function main(): Promise<void> {
 
 	const shutdown = async (signal: string) => {
 		console.log(`[napicate] received ${signal}, shutting down...`);
-		pool.disposeAll();
+		await pool.shutdown();
 		await onebot.close();
 		process.exit(0);
 	};

@@ -14,7 +14,7 @@ import {
 	SettingsManager,
 	type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import type { BridgeConfig } from "./config.js";
+import type { BridgeConfig, RenderMode } from "./config.js";
 import { formatForQQ } from "./format-qq.js";
 import { type GroupFileMeta, GroupHistoryStore, type GroupImageMeta } from "./group-history.js";
 import {
@@ -29,8 +29,15 @@ import {
 	resolveMessageTree,
 	stripTriggerPrefix,
 } from "./message-normalizer.js";
+import {
+	extractThrownErrorDetails,
+	formatModelErrorForQQ,
+	type PromptableSessionLike,
+	runPromptWithErrorCapture,
+} from "./model-error.js";
 import type { ChatTarget, GroupUploadNotice, IncomingChatMessage, OneBotServer } from "./onebot-server.js";
 import { createQQCustomTools, type QQGroupMediaTools } from "./qq-tools.js";
+import { ReplyRenderer, shouldRenderAsImage } from "./reply-renderer.js";
 import { createBwrapBashOperations } from "./sandbox/bwrap-bash.js";
 import {
 	createJailedEditOperations,
@@ -56,9 +63,15 @@ interface ManagedSession {
 	sessionDir: string;
 	quotaBytes: number;
 	session?: AgentSession;
+	renderModeOverride?: RenderMode;
 	privateMediaRegistry: PrivateMediaRegistry;
 	busy: boolean;
 	lastUsedAt: number;
+}
+
+export interface SessionPoolOptions {
+	renderer?: ReplyRenderer;
+	sessionFactory?: (entry: ManagedSession, forceFreshSession: boolean) => Promise<AgentSession>;
 }
 
 interface PromptImageAttachment {
@@ -67,12 +80,23 @@ interface PromptImageAttachment {
 	mimeType: string;
 }
 
-const SLASH_COMMANDS = new Set(["/ping", "/help", "/status", "/files", "/clean", "/new", "/abort", "/reload"]);
+const SLASH_COMMANDS = new Set(["/ping", "/help", "/status", "/files", "/clean", "/new", "/abort", "/reload", "/render"]);
 const MAX_INLINE_VISION_IMAGES = 4;
 const MAX_INLINE_IMAGE_BYTES = 5 * 1024 * 1024;
 const MAX_PRIVATE_INDEXED_MEDIA = 200;
 const EMPTY_TRIGGER_REPLY =
 	"你只 @ 了我但没有发具体内容（文字、图片、文件、引用或合并转发记录）。请在 @ 我时附上想问或想处理的内容，或发 /help 查看指令。";
+
+function formatRenderModeLabel(mode: RenderMode): string {
+	switch (mode) {
+		case "auto":
+			return "auto（长文/表格/代码/公式自动转图）";
+		case "always":
+			return "image（强制渲染图片）";
+		case "off":
+			return "text（纯文本直发）";
+	}
+}
 
 export class SessionPool {
 	private sessions = new Map<string, ManagedSession>();
@@ -80,16 +104,28 @@ export class SessionPool {
 	private modelRuntime: ModelRuntime | null = null;
 	private cleanupTimer: NodeJS.Timeout;
 	readonly groupHistory: GroupHistoryStore;
+	readonly replyRenderer: ReplyRenderer;
+	private readonly customSessionFactory?: SessionPoolOptions["sessionFactory"];
 
 	constructor(
 		private readonly config: BridgeConfig,
 		private readonly onebot: OneBotServer,
+		options?: SessionPoolOptions,
 	) {
 		this.groupHistory = new GroupHistoryStore({
 			historyDir: path.join(config.workspacesRoot, "group-history"),
 			persistMax: config.groupHistoryPersistMax,
 			singleMsgMaxChars: config.groupHistorySingleMsgMaxChars,
 		});
+		this.replyRenderer =
+			options?.renderer ??
+			new ReplyRenderer({
+				widthPx: config.renderWidthPx,
+				pageMaxHeightPx: config.renderPageMaxHeightPx,
+				deviceScaleFactor: config.renderDeviceScaleFactor,
+				chromeExecutablePath: config.chromeExecutablePath,
+			});
+		this.customSessionFactory = options?.sessionFactory;
 		this.cleanupTimer = setInterval(() => this.evictIdleSessions(), 60_000);
 	}
 
@@ -257,15 +293,64 @@ export class SessionPool {
 		}
 	}
 
+	private getEffectiveRenderMode(entry: ManagedSession): RenderMode {
+		return entry.renderModeOverride ?? this.config.renderMode;
+	}
+
+	private async deliverAssistantReply(entry: ManagedSession, rawReply: string): Promise<void> {
+		const trimmed = rawReply.trim();
+		if (!trimmed) {
+			await this.sendTextAndRecord(entry, "（已处理完成，无额外文本回复）");
+			return;
+		}
+
+		const decision = shouldRenderAsImage(trimmed, {
+			mode: this.getEffectiveRenderMode(entry),
+			minChars: this.config.renderMinChars,
+			minLines: this.config.renderMinLines,
+		});
+		if (!decision.shouldRender) {
+			await this.sendTextAndRecord(entry, trimmed);
+			return;
+		}
+
+		try {
+			const rendered = await this.replyRenderer.renderMarkdownToPngPages(trimmed);
+			if (rendered.pages.length === 0) {
+				throw new Error("Renderer produced 0 pages");
+			}
+			let lastMessageId: string | undefined;
+			for (let i = 0; i < rendered.pages.length; i++) {
+				const mid = await this.onebot.sendImage(entry.target, rendered.pages[i]);
+				if (mid) lastMessageId = mid;
+				if (i < rendered.pages.length - 1) {
+					await new Promise((r) => setTimeout(r, 300));
+				}
+			}
+			if (entry.target.type === "group" && entry.target.groupId) {
+				await this.groupHistory.recordBotReply(entry.target.groupId, formatForQQ(trimmed), {
+					forSessionKey: entry.key,
+					messageId: lastMessageId,
+				});
+			}
+		} catch (err) {
+			console.warn(
+				`[reply-renderer] render failed for ${entry.key} (reason=${decision.reason}), falling back to text:`,
+				err,
+			);
+			await this.sendTextAndRecord(entry, trimmed);
+		}
+	}
+
 	private buildSystemPrompt(entry: ManagedSession): string {
 		const quotaMb = (entry.quotaBytes / (1024 * 1024)).toFixed(0);
 		const isGroup = entry.target.type === "group";
 		return [
 			"你是运行在服务器上的 QQ AI 助手。",
 			"",
-			"【输出格式硬性要求】",
-			"1. QQ 客户端不支持 Markdown 渲染。严禁使用 **加粗**、*斜体*、# 标题、--- 分割线、Markdown 表格（|...|）以及多余的 ``` 代码块标记；请只输出干净的纯文本、自然换行和简单要点。",
-			"2. 说话像正常 QQ 聊天一样简短直接：普通闲聊与简单问答控制在 1~4 句话以内，先给结论、少废话、不套模板、不自我重复；只有当用户明确要求详细分析、写长文或完整代码时才展开。",
+			"【输出格式要求】",
+			"1. 普通闲聊与简单问答保持 1~4 句话以内的干净纯文本，先给结论、少废话、不套模板、不自我重复。",
+			"2. 当撰写长文、深度分析、对比表格、代码块或数学公式推导时，请正常使用标准 Markdown（标题、列表、表格、```lang 围栏代码块）与 LaTeX 数学公式（行内 $...$ 或块级 $$...$$），系统会自动将其渲染成高清护眼卡片图片发出。",
 			"3. 不要向用户汇报你内部调用了什么工具、脚本或工作区路径，直接给最终结果。",
 			"",
 			"【工作区与图片/文件/转发能力】",
@@ -352,6 +437,9 @@ export class SessionPool {
 	}
 
 	private async createPiSession(entry: ManagedSession, forceFreshSession = false): Promise<AgentSession> {
+		if (this.customSessionFactory) {
+			return this.customSessionFactory(entry, forceFreshSession);
+		}
 		const modelRuntime = await this.getModelRuntime();
 		const available = await modelRuntime.getAvailable();
 		if (available.length === 0) {
@@ -474,7 +562,8 @@ export class SessionPool {
 				[
 					"可用指令（仅作用于当前场景与你的独立上下文）：",
 					"/ping - 检查桥接连通性",
-					"/status - 查看当前工作区占用、总配额与模型状态",
+					"/status - 查看当前工作区占用、总配额、渲染模式与模型状态",
+					"/render auto | text | image - 切换当前会话的回复渲染模式（自动/纯文本/图片）",
 					"/files - 列出当前工作区文件",
 					"/clean - 清空当前工作区文件（保留对话记录）",
 					"/new - 开启全新对话上下文",
@@ -483,6 +572,35 @@ export class SessionPool {
 					"直接发消息、图片、文件、引用或合并转发聊天记录即可交互。",
 				].join("\n"),
 			);
+			return true;
+		}
+		if (cmd === "/render") {
+			const arg = cmdLine.trim().split(/\s+/)[1]?.toLowerCase();
+			if (!arg) {
+				const eff = this.getEffectiveRenderMode(entry);
+				const source = entry.renderModeOverride ? `当前会话覆盖，全局默认 ${this.config.renderMode}` : "全局默认";
+				await this.sendTextAndRecord(
+					entry,
+					`当前渲染模式：${formatRenderModeLabel(eff)}（${source}）\n用法：/render auto | text | image`,
+				);
+				return true;
+			}
+			if (arg === "auto") {
+				entry.renderModeOverride = "auto";
+				await this.sendTextAndRecord(entry, `已切换当前会话渲染模式为：${formatRenderModeLabel("auto")}`);
+				return true;
+			}
+			if (arg === "text" || arg === "off") {
+				entry.renderModeOverride = "off";
+				await this.sendTextAndRecord(entry, `已切换当前会话渲染模式为：${formatRenderModeLabel("off")}`);
+				return true;
+			}
+			if (arg === "image" || arg === "always") {
+				entry.renderModeOverride = "always";
+				await this.sendTextAndRecord(entry, `已切换当前会话渲染模式为：${formatRenderModeLabel("always")}`);
+				return true;
+			}
+			await this.sendTextAndRecord(entry, "无效参数。用法：/render auto | text | image");
 			return true;
 		}
 		if (cmd === "/status") {
@@ -498,11 +616,16 @@ export class SessionPool {
 				: avail.length > 0
 					? `就绪 (${avail.length} 个可用模型，默认 ${avail[0].provider}/${avail[0].id})`
 					: "未配置 API（请管理员配置 Pi Agent 目录下的 models.json / auth.json）";
+			const effRender = this.getEffectiveRenderMode(entry);
+			const renderDesc = entry.renderModeOverride
+				? `${formatRenderModeLabel(effRender)}（当前会话覆盖，全局默认 ${this.config.renderMode}）`
+				: `${formatRenderModeLabel(effRender)}（全局默认）`;
 			const lines = [
 				`上下文：${entry.key}`,
 				`当前工作区：${wsUsedMb} MB`,
 				`用户总占用：${userUsedMb} MB / ${quotaMb} MB`,
 				`当前状态：${entry.busy ? "执行中" : "空闲"}`,
+				`渲染模式：${renderDesc}`,
 				`模型状态：${modelStr}`,
 			];
 			if (entry.target.type === "group" && entry.target.groupId) {
@@ -719,27 +842,54 @@ export class SessionPool {
 			}
 
 			const promptText = parts.join("\n");
-			await entry.session.prompt(
+			const outcome = await runPromptWithErrorCapture(
+				entry.session as unknown as PromptableSessionLike,
 				promptText,
 				promptImages.length > 0 ? { images: promptImages } : undefined,
 			);
+
+			if (outcome.status === "error") {
+				// Do NOT advance group cursor and do NOT pollute groupHistory with error receipts
+				const errorMessage = formatModelErrorForQQ(outcome, {
+					extraSecrets: [this.config.onebotToken],
+				});
+				console.error(`[session:${entry.key}] model error (${outcome.modelTag}, ${outcome.stopReason}):`, errorMessage);
+				await this.onebot.sendRawText(entry.target, errorMessage);
+				return;
+			}
+
+			if (outcome.status === "aborted") {
+				await this.onebot.sendText(entry.target, "本次任务已中断（stopReason=aborted）。");
+				return;
+			}
 
 			if (msg.messageType === "group" && recordedSeq !== undefined) {
 				await this.groupHistory.setCursor(entry.sessionDir, recordedSeq);
 			}
 
-			const reply = entry.session.getLastAssistantText()?.trim();
-			await this.sendTextAndRecord(entry, reply || "（已处理完成，无额外文本回复）");
+			await this.deliverAssistantReply(entry, outcome.text);
 		} catch (err) {
-			const message = (err as Error).message;
+			const message = err instanceof Error ? err.message : String(err);
 			if (message === "NO_MODEL_CONFIGURED") {
 				await this.sendTextAndRecord(
 					entry,
 					"还没有给 Pi 配置大模型 API。\n请管理员配置 Pi Agent 目录下的 models.json / auth.json。\n配完后在 QQ 发 /reload 即可立刻开聊。",
 				);
 			} else {
-				console.error(`[session:${entry.key}] error:`, err);
-				await this.sendTextAndRecord(entry, `执行出错：${message.slice(0, 300)}`);
+				const modelTag = entry.session?.model
+					? `${entry.session.model.provider}/${entry.session.model.id}`
+					: "unknown/unknown";
+				const formatted = formatModelErrorForQQ(
+					{
+						status: "error",
+						stopReason: "exception",
+						modelTag,
+						rawError: extractThrownErrorDetails(err),
+					},
+					{ extraSecrets: [this.config.onebotToken] },
+				);
+				console.error(`[session:${entry.key}] error:`, formatted);
+				await this.onebot.sendRawText(entry.target, formatted);
 			}
 		} finally {
 			entry.busy = false;
@@ -764,5 +914,15 @@ export class SessionPool {
 			entry.session?.dispose();
 		}
 		this.sessions.clear();
+		void this.replyRenderer.dispose();
+	}
+
+	async shutdown(): Promise<void> {
+		clearInterval(this.cleanupTimer);
+		for (const entry of this.sessions.values()) {
+			entry.session?.dispose();
+		}
+		this.sessions.clear();
+		await this.replyRenderer.dispose();
 	}
 }

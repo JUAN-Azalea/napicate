@@ -33,8 +33,17 @@ Lightweight NapCat (OneBot v11) bridge for [Pi Coding Agent](https://www.npmjs.c
   - 当前触发消息直接附带或显式引用的图片直通视觉模型并保存到 `/workspace/inbox/`；
   - 群监听流中的历史图片、群文件上传与合并转发均不预下载/预展开，仅记录轻量占位（`#msg_<id>`、`#file_<seq>`、`#fwd_<seq>`）；
   - 提供 `inspect_image`、`fetch_group_file` 与 `read_forward` 三个按需工具（无 `group_id` 参数，严格限定在当前群作用域并受汇总配额与大小上限约束），展开转发后自动索引内部图片/文件（`#fwd_..._img_N`、`#fwd_..._file_N`）供后续按需查看。
-- **QQ 纯文本输出与空 `@` 主动提示**：
-  - 系统提示词与 `formatForQQ()` 确定性清洗 Markdown 语法（标题、加粗、表格分割线、代码块围栏等），同时保留 `snake_case` 与 URL；
+- **长回复 / 富文本米色护眼卡片自动渲染（防刷屏 & 防 QQ 压糊）**：
+  - 默认 `auto` 模式下，1~4 句日常闲聊继续走 `formatForQQ()` 纯文本直发；长文本（`> 380` 字或 `> 12` 行）以及包含 Markdown 表格、围栏代码块或 LaTeX 数学公式的回复自动通过离线 `markdown-it` + `highlight.js` + `katex` 与本机无头 Chrome 渲染为 2x DPR 米色护眼纸张风高清 PNG 卡片；
+  - 惰性单实例 Chrome 空闲 3 分钟自动关闭释放内存；严格 `html: false` + CSP + 禁用脚本执行 + CDP 全请求拦截 + DNS 阻断，杜绝渲染期 XSS/SSRF 与本地文件泄露；
+  - 超过单页高度上限（默认逻辑高 `2400px`）时按段落、表格行（续页自动保留表头）、代码行与列表边界智能分页切图并标注页码（如 `1 / 3`），异常时自动降级为纯文本分片；发图后写入群监听流的仍是原文纯文本摘要以保持群上下文连贯；
+  - 支持 `/render auto | text | image` 按当前会话临时切换渲染模式。
+- **模型端报错全链路原封不动透传**：
+  - 通过 `src/model-error.ts` 订阅本轮 `message_end` / `auto_retry_end` 事件并严格切片当前回合消息，彻底修复 Pi SDK 静默吞掉 `stopReason === "error"` 或误回旧回合文本的问题；
+  - 上游报错（含 429/502/余额不足/上下文超限与抛出异常）绕过 `formatForQQ()` 与 300 字截断，附轻量定位头原样发回（仅对 `sk-...`、`Bearer`、`apiKey`、`onebotToken` 等密钥打码，并对超长 HTML 错误页设 4000 字安全上限）；
+  - 报错时绝不推进群监听流游标、不污染群上下文，便于用户重试时完整保留增量群聊记录。
+- **QQ 纯文本兜底与空 `@` 主动提示**：
+  - 短回复走 `formatForQQ()` 确定性清洗 Markdown 语法（保留 `snake_case` 与 URL）；
   - `cleanVisibleText()` 清洗零宽、BOM、bidi、软连字符等不可见字符，群聊仅 `@bot` 或仅发 `/pi` 无有效载荷时主动回复提示，不计限流、不建会话、不推进游标。
 
 ---
@@ -56,6 +65,8 @@ napicate/
 │   ├── onebot-server.ts         # OneBot v11 反向 WS 服务、鉴权与媒体收发
 │   ├── qq-tools.ts              # send_image / send_file / web_fetch / inspect_image / fetch_group_file / read_forward
 │   ├── format-qq.ts             # QQ 纯文本 Markdown 清洗器
+│   ├── model-error.ts           # Pi SDK 本轮报错捕获、异常提取与密钥脱敏
+│   ├── reply-renderer.ts        # 离线 Markdown/Highlight/KaTeX 米色护眼卡片渲染与自动分页
 │   ├── session-pool.ts          # 会话池、并发保护、限流、斜杠指令与 Pi SDK 编排
 │   ├── sandbox/
 │   │   ├── path-jail.ts         # /workspace 路径牢笼与汇总配额检查
@@ -63,7 +74,8 @@ napicate/
 │   └── test/
 │       ├── sandbox.test.ts      # 沙箱、SSRF 与 QQ 格式化单测
 │       ├── architecture.test.ts # 6 上下文隔离、汇总配额、历史游标与按需工具单测
-│       └── normalizer.test.ts   # 多层转发、环检测、引用链与空触发单测
+│       ├── normalizer.test.ts   # 多层转发、环检测、引用链与空触发单测
+│       └── renderer-and-errors.test.ts # 米色卡片渲染、安全拦截、分页与模型报错透传单测
 ├── LICENSE                      # MITNC-1.0 协议全文
 ├── package.json
 └── tsconfig.json
@@ -75,12 +87,13 @@ napicate/
 
 ### 1. 安装系统依赖
 
-需要 **Node.js 22+**、**Bubblewrap (`bwrap`)**，以及可选的文档处理工具与 Python 依赖（供沙箱内 `bash` 使用）：
+需要 **Node.js 22+**、**Bubblewrap (`bwrap`)**、用于富文本卡片渲染的 **Google Chrome / Chromium** 与中文字体（`fonts-noto-cjk`），以及可选的文档处理工具与 Python 依赖（供沙箱内 `bash` 使用）：
 
 ```bash
 sudo apt update
-sudo apt install -y nodejs npm bubblewrap poppler-utils unzip \
+sudo apt install -y nodejs npm bubblewrap fonts-noto-cjk poppler-utils unzip \
   python3-pil python3-pypdf python3-docx python3-openpyxl python3-pandas python3-matplotlib
+# 若尚未安装 Google Chrome，也可安装 chromium-browser 并在 config.json 中指定 chromeExecutablePath
 ```
 
 ### 2. 创建低权运行账号与目录
@@ -176,6 +189,10 @@ sudo systemctl status napicate.service
 | `forwardMaxNodes` | `200` | 合并转发递归展开全局节点数预算上限 |
 | `forwardMaxChars` | `12000` | 合并转发/引用渲染字符预算上限 |
 | `replyMaxDepth` | `4` | 引用链递归展开最大层数上限 |
+| `renderMode` | `"auto"` | 回复渲染模式：`auto`（自动）/ `always`（强制图片）/ `off`（纯文本） |
+| `renderMinChars` / `renderMinLines` | `380` / `12` | `auto` 模式下触发卡片渲染的字符数/行数阈值 |
+| `renderWidthPx` / `renderPageMaxHeightPx` | `780` / `2400` | 卡片逻辑宽度与单页最大逻辑高度（超出自动按块分页） |
+| `renderDeviceScaleFactor` | `2` | 渲染像素倍率（2x DPR 高清 PNG） |
 
 ---
 
@@ -187,7 +204,8 @@ sudo systemctl status napicate.service
 | --- | --- |
 | `/ping` | 检查桥接连通性 |
 | `/help` | 查看指令帮助 |
-| `/status` | 查看当前工作区占用、用户总配额、模型状态及群监听游标 |
+| `/status` | 查看当前工作区占用、用户总配额、渲染模式、模型状态及群监听游标 |
+| `/render auto \| text \| image` | 临时覆盖当前会话的回复渲染模式（自动/纯文本/图片） |
 | `/files` | 列出当前场景工作区文件 |
 | `/clean` | 清空当前场景工作区文件（不影响其他群/私聊与对话记录） |
 | `/new` | 开启全新对话上下文（群聊同时重置本会话游标） |

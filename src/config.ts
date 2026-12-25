@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 
 export type WorkspaceMode = "per_scene_user" | "per_user_private_shared_group" | "per_user_always";
 export type GroupTriggerMode = "at" | "always";
+export type RenderMode = "auto" | "always" | "off";
 
 export interface BridgeConfig {
 	listenHost: string;
@@ -26,6 +27,13 @@ export interface BridgeConfig {
 	forwardMaxNodes: number;
 	forwardMaxChars: number;
 	replyMaxDepth: number;
+	renderMode: RenderMode;
+	renderMinChars: number;
+	renderMinLines: number;
+	renderWidthPx: number;
+	renderPageMaxHeightPx: number;
+	renderDeviceScaleFactor: number;
+	chromeExecutablePath?: string;
 	adminUsers: string[];
 	blockedUsers: string[];
 	blockedGroups: string[];
@@ -55,16 +63,33 @@ const DEFAULT_CONFIG: BridgeConfig = {
 	forwardMaxNodes: 200,
 	forwardMaxChars: 12000,
 	replyMaxDepth: 4,
+	renderMode: "auto",
+	renderMinChars: 380,
+	renderMinLines: 12,
+	renderWidthPx: 780,
+	renderPageMaxHeightPx: 2400,
+	renderDeviceScaleFactor: 2,
 	adminUsers: [],
 	blockedUsers: [],
 	blockedGroups: [],
 	systemPromptExtra: "",
 };
 
-function positiveInt(value: unknown, fallback: number): number {
+function positiveInt(value: unknown, fallback: number, min = 1): number {
 	const num = typeof value === "number" ? value : typeof value === "string" ? Number(value) : NaN;
-	if (!Number.isFinite(num) || num <= 0) return fallback;
+	if (!Number.isFinite(num) || num < min) return fallback;
 	return Math.floor(num);
+}
+
+function validScaleFactor(value: unknown, fallback: number): number {
+	const num = typeof value === "number" ? value : typeof value === "string" ? Number(value) : NaN;
+	if (!Number.isFinite(num) || num < 1 || num > 4) return fallback;
+	return num;
+}
+
+function validRenderMode(value: unknown, fallback: RenderMode): RenderMode {
+	if (value === "auto" || value === "always" || value === "off") return value;
+	return fallback;
 }
 
 export function loadConfig(
@@ -85,6 +110,16 @@ export function loadConfig(
 		forwardMaxNodes: positiveInt(parsed.forwardMaxNodes, DEFAULT_CONFIG.forwardMaxNodes),
 		forwardMaxChars: positiveInt(parsed.forwardMaxChars, DEFAULT_CONFIG.forwardMaxChars),
 		replyMaxDepth: positiveInt(parsed.replyMaxDepth, DEFAULT_CONFIG.replyMaxDepth),
+		renderMode: validRenderMode(parsed.renderMode, DEFAULT_CONFIG.renderMode),
+		renderMinChars: positiveInt(parsed.renderMinChars, DEFAULT_CONFIG.renderMinChars),
+		renderMinLines: positiveInt(parsed.renderMinLines, DEFAULT_CONFIG.renderMinLines),
+		renderWidthPx: positiveInt(parsed.renderWidthPx, DEFAULT_CONFIG.renderWidthPx, 320),
+		renderPageMaxHeightPx: positiveInt(parsed.renderPageMaxHeightPx, DEFAULT_CONFIG.renderPageMaxHeightPx, 400),
+		renderDeviceScaleFactor: validScaleFactor(parsed.renderDeviceScaleFactor, DEFAULT_CONFIG.renderDeviceScaleFactor),
+		chromeExecutablePath:
+			typeof parsed.chromeExecutablePath === "string" && parsed.chromeExecutablePath.trim()
+				? parsed.chromeExecutablePath.trim()
+				: undefined,
 		adminUsers: (parsed.adminUsers ?? []).map(String),
 		blockedUsers: (parsed.blockedUsers ?? []).map(String),
 		blockedGroups: (parsed.blockedGroups ?? []).map(String),
